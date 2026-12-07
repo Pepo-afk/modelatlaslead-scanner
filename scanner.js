@@ -16,7 +16,7 @@ const COMPANY_CONCURRENCY = 15;
 const GLOBAL_HTTP_CONCURRENCY = 40;
 const FETCH_TIMEOUT_MS = 5000;
 const SCAN_BATCH_SIZE = 5000;
-const CHUNK_SIZE = 500;
+const CHUNK_SIZE = 500; // Process 500 at a time to prevent OOM
 const DB_PAGE_SIZE = 1000;
 const MAX_ARTICLE_LINKS = 20;
 
@@ -116,8 +116,6 @@ function countJobs(html) {
   return maxCount;
 }
 
-// Extract article links from blog/press index pages.
-// Returns an array of { url, title } for links that look like specific articles.
 function extractArticleLinks($, baseUrl) {
   const hostname = new URL(baseUrl).hostname;
   const basePath = new URL(baseUrl).pathname.replace(/\/$/, '');
@@ -131,26 +129,16 @@ function extractArticleLinks($, baseUrl) {
     if (!text || text.length < 20 || text.length > 200) return;
 
     let url;
-    try {
-      url = new URL(href, baseUrl);
-    } catch {
-      return;
-    }
+    try { url = new URL(href, baseUrl); } catch { return; }
     if (url.hostname !== hostname) return;
     if (isBlacklisted(url.href)) return;
 
     const path = url.pathname.replace(/\/$/, '');
-    // Must be deeper than the index page (index is /blog, article is /blog/xyz)
     if (path === basePath) return;
-    if (!path.startsWith(basePath + '/') && !basePath.includes(path.split('/').filter(Boolean)[0])) {
-      // allow if same first segment
-    }
-
-    // Must have at least 2 path segments (avoid /about, /contact)
+    
     const segments = path.split('/').filter(Boolean);
     if (segments.length < 2) return;
 
-    // Skip obvious nav/utility paths
     const lower = path.toLowerCase();
     if (/\/(about|contact|pricing|signup|login|careers|jobs|tags|category|categories|author|page|search|subscribe)\b/.test(lower)) return;
     if (/\.(png|jpg|jpeg|gif|svg|pdf|zip)$/i.test(lower)) return;
@@ -183,11 +171,7 @@ function pickCandidatePages(links, baseUrl) {
 
   for (const href of links) {
     let url;
-    try {
-      url = new URL(href, baseUrl);
-    } catch {
-      continue;
-    }
+    try { url = new URL(href, baseUrl); } catch { continue; }
     if (url.hostname !== hostname) continue;
     if (isBlacklisted(url.href)) continue;
     const path = url.pathname;
@@ -239,10 +223,7 @@ async function fetchCompaniesBatch(limit) {
       .not('website_url', 'ilike', '%linkedin.com%')
       .order('last_scanned_at', { ascending: true, nullsFirst: true })
       .range(from, to);
-    if (error) {
-      console.error('Company fetch failed:', error.message);
-      break;
-    }
+    if (error) { console.error('Company fetch failed:', error.message); break; }
     if (!data || data.length === 0) break;
     rows.push(...data);
     if (data.length < DB_PAGE_SIZE) break;
@@ -267,10 +248,8 @@ async function scanCompany(company, scanRunId) {
       if (href) links.push(href);
     });
     candidates = pickCandidatePages(links, website);
-    homeRes.data = null;
-  } catch {
-    return;
-  }
+    homeRes.data = null; // FREE MEMORY
+  } catch { return; }
 
   if (candidates.length === 0) return;
 
@@ -281,9 +260,7 @@ async function scanCompany(company, scanRunId) {
     .eq('is_active', true);
   const existingMap = new Map((existingPages || []).map(p => [p.page_url, p]));
 
-  const existingCandidateIds = candidates
-    .map(c => existingMap.get(c.url)?.id)
-    .filter(Boolean);
+  const existingCandidateIds = candidates.map(c => existingMap.get(c.url)?.id).filter(Boolean);
 
   const latestSnapByPage = new Map();
   if (existingCandidateIds.length > 0) {
@@ -293,9 +270,7 @@ async function scanCompany(company, scanRunId) {
       .in('company_page_id', existingCandidateIds)
       .order('fetched_at', { ascending: false });
     for (const row of snaps || []) {
-      if (!latestSnapByPage.has(row.company_page_id)) {
-        latestSnapByPage.set(row.company_page_id, row);
-      }
+      if (!latestSnapByPage.has(row.company_page_id)) latestSnapByPage.set(row.company_page_id, row);
     }
   }
 
@@ -317,24 +292,20 @@ async function scanCompany(company, scanRunId) {
     const etag = res.headers?.etag || null;
     const lastModified = res.headers?.['last-modified'] || null;
 
-    // Extract article links for blog and press pages
     let articleLinks = null;
     if (candidate.pageType === 'blog' || candidate.pageType === 'press') {
       try {
         articleLinks = extractArticleLinks($, candidate.url);
         if (articleLinks.length === 0) articleLinks = null;
-      } catch {
-        articleLinks = null;
-      }
+      } catch { articleLinks = null; }
     }
 
     const result = {
       candidate, existing, status: 'fetched',
       cleanedText, textHash, jobCount, etag, lastModified,
-      httpStatus: res.status,
-      articleLinks,
+      httpStatus: res.status, articleLinks,
     };
-    res.data = null;
+    res.data = null; // FREE MEMORY
     return result;
   }));
 
@@ -352,13 +323,8 @@ async function scanCompany(company, scanRunId) {
     if (status === 'not_modified') {
       if (existing) {
         pageUpsertRows.push({
-          id: existing.id,
-          company_id: company.id,
-          page_url: candidate.url,
-          page_type: candidate.pageType,
-          is_active: true,
-          last_scan_at: new Date().toISOString(),
-          last_status: 'ok',
+          id: existing.id, company_id: company.id, page_url: candidate.url, page_type: candidate.pageType,
+          is_active: true, last_scan_at: new Date().toISOString(), last_status: 'ok',
         });
       }
       continue;
@@ -370,50 +336,31 @@ async function scanCompany(company, scanRunId) {
 
     if (!existing) {
       newPageRows.push({
-        company_id: company.id,
-        page_url: candidate.url,
-        page_type: candidate.pageType,
-        is_active: true,
-        last_status: 'pending',
+        company_id: company.id, page_url: candidate.url, page_type: candidate.pageType,
+        is_active: true, last_status: 'pending',
         _pendingSnapshot: { cleanedText, textHash, jobCount, httpStatus, articleLinks },
         _pendingUpdate: { etag, lastModified, jobCount },
       });
     } else {
       pageUpsertRows.push({
-        id: existing.id,
-        company_id: company.id,
-        page_url: candidate.url,
-        page_type: candidate.pageType,
-        is_active: true,
-        last_scan_at: new Date().toISOString(),
-        last_status: contentChanged ? 'changed' : 'ok',
-        signals_generated: contentChanged ? false : undefined,
-        job_count: jobCount,
-        etag,
-        last_modified: lastModified,
+        id: existing.id, company_id: company.id, page_url: candidate.url, page_type: candidate.pageType,
+        is_active: true, last_scan_at: new Date().toISOString(), last_status: contentChanged ? 'changed' : 'ok',
+        signals_generated: contentChanged ? false : undefined, job_count: jobCount, etag, last_modified: lastModified,
       });
       if (contentChanged) {
         snapshotRows.push({
-          company_page_id: existing.id,
-          scan_run_id: scanRunId,
-          cleaned_text: cleanedText,
-          text_hash: textHash,
-          job_count: jobCount,
-          http_status: httpStatus,
-          article_links: articleLinks,
+          company_page_id: existing.id, scan_run_id: scanRunId, cleaned_text: cleanedText,
+          text_hash: textHash, job_count: jobCount, http_status: httpStatus, article_links: articleLinks,
         });
       }
     }
   }
 
-  fetchResults.length = 0;
+  fetchResults.length = 0; // FREE MEMORY
 
   if (newPageRows.length > 0) {
     const insertPayload = newPageRows.map(({ _pendingSnapshot, _pendingUpdate, ...row }) => row);
-    const { data: inserted, error: insertErr } = await supabase
-      .from('company_pages')
-      .insert(insertPayload)
-      .select('id, page_url');
+    const { data: inserted, error: insertErr } = await supabase.from('company_pages').insert(insertPayload).select('id, page_url');
 
     if (!insertErr && inserted) {
       const idByUrl = new Map(inserted.map(r => [r.page_url, r.id]));
@@ -421,26 +368,12 @@ async function scanCompany(company, scanRunId) {
         const id = idByUrl.get(row.page_url);
         if (!id) continue;
         snapshotRows.push({
-          company_page_id: id,
-          scan_run_id: scanRunId,
-          cleaned_text: row._pendingSnapshot.cleanedText,
-          text_hash: row._pendingSnapshot.textHash,
-          job_count: row._pendingSnapshot.jobCount,
-          http_status: row._pendingSnapshot.httpStatus,
-          article_links: row._pendingSnapshot.articleLinks,
+          company_page_id: id, scan_run_id: scanRunId, cleaned_text: row._pendingSnapshot.cleanedText,
+          text_hash: row._pendingSnapshot.textHash, job_count: row._pendingSnapshot.jobCount, http_status: row._pendingSnapshot.httpStatus, article_links: row._pendingSnapshot.articleLinks,
         });
         pageUpsertRows.push({
-          id,
-          company_id: company.id,
-          page_url: row.page_url,
-          page_type: row.page_type,
-          is_active: true,
-          last_scan_at: new Date().toISOString(),
-          last_status: 'changed',
-          signals_generated: false,
-          job_count: row._pendingUpdate.jobCount,
-          etag: row._pendingUpdate.etag,
-          last_modified: row._pendingUpdate.lastModified,
+          id, company_id: company.id, page_url: row.page_url, page_type: row.page_type, is_active: true, last_scan_at: new Date().toISOString(),
+          last_status: 'changed', signals_generated: false, job_count: row._pendingUpdate.jobCount, etag: row._pendingUpdate.etag, last_modified: row._pendingUpdate.lastModified,
         });
       }
     }
@@ -449,24 +382,15 @@ async function scanCompany(company, scanRunId) {
   for (const [url, page] of existingMap.entries()) {
     if (!seenPageUrls.has(url)) {
       pageUpsertRows.push({
-        id: page.id,
-        company_id: company.id,
-        page_url: url,
-        page_type: page.page_type,
-        is_active: false,
-        last_status: 'disappeared',
+        id: page.id, company_id: company.id, page_url: url, page_type: page.page_type, is_active: false, last_status: 'disappeared',
       });
     }
   }
 
-  if (snapshotRows.length > 0) {
-    await supabase.from('page_snapshots').insert(snapshotRows);
-  }
+  if (snapshotRows.length > 0) await supabase.from('page_snapshots').insert(snapshotRows);
   if (pageUpsertRows.length > 0) {
     const cleaned = pageUpsertRows.map(row => {
-      const out = {};
-      for (const [k, v] of Object.entries(row)) if (v !== undefined) out[k] = v;
-      return out;
+      const out = {}; for (const [k, v] of Object.entries(row)) if (v !== undefined) out[k] = v; return out;
     });
     await supabase.from('company_pages').upsert(cleaned, { onConflict: 'id' });
   }
@@ -475,29 +399,19 @@ async function scanCompany(company, scanRunId) {
 async function main() {
   console.log(`Starting rotation scan (batch: ${SCAN_BATCH_SIZE}, chunk: ${CHUNK_SIZE})...`);
 
-  const { data: run, error: runErr } = await supabase
-    .from('scan_runs')
-    .insert({ status: 'running' })
-    .select('id')
-    .single();
-  if (runErr || !run) {
-    console.error('Could not create scan_run:', runErr?.message);
-    process.exit(1);
-  }
+  const { data: run, error: runErr } = await supabase.from('scan_runs').insert({ status: 'running' }).select('id').single();
+  if (runErr || !run) { console.error('Could not create scan_run:', runErr?.message); process.exit(1); }
   const scanRunId = run.id;
 
   const companies = await fetchCompaniesBatch(SCAN_BATCH_SIZE);
 
   if (!companies || companies.length === 0) {
     console.log('No companies to scan.');
-    await supabase
-      .from('scan_runs')
-      .update({ status: 'completed', companies_scanned: 0 })
-      .eq('id', scanRunId);
+    await supabase.from('scan_runs').update({ status: 'completed', companies_scanned: 0 }).eq('id', scanRunId);
     return;
   }
 
-  console.log(`Scanning ${companies.length} companies...`);
+  console.log(`Scanning ${companies.length} companies in chunks of ${CHUNK_SIZE}...`);
 
   const scannedIds = [];
   let companiesScanned = 0;
@@ -525,40 +439,24 @@ async function main() {
     const memAfter = Math.round(process.memoryUsage().heapUsed / 1024 / 1024);
     console.log(`  Chunk ${chunkNumber} done. Heap: ${memAfter}MB`);
 
-    if (typeof global.gc === 'function') global.gc();
+    // This ONLY works because of --expose-gc in the YAML file
+    if (typeof global.gc === 'function') global.gc(); 
   }
 
   const nowIso = new Date().toISOString();
   const UPDATE_CHUNK = 500;
   for (let i = 0; i < scannedIds.length; i += UPDATE_CHUNK) {
     const slice = scannedIds.slice(i, i + UPDATE_CHUNK);
-    const { error: updErr } = await supabase
-      .from('companies')
-      .update({ last_scanned_at: nowIso })
-      .in('id', slice);
+    const { error: updErr } = await supabase.from('companies').update({ last_scanned_at: nowIso }).in('id', slice);
     if (updErr) console.error('Failed to update last_scanned_at chunk:', updErr.message);
   }
 
-  const { count } = await supabase
-    .from('page_snapshots')
-    .select('id', { count: 'exact', head: true })
-    .eq('scan_run_id', scanRunId);
-
-  await supabase
-    .from('scan_runs')
-    .update({
-      finished_at: new Date().toISOString(),
-      status: 'completed',
-      companies_scanned: companiesScanned,
-      pages_scanned: count || 0,
-      errors,
-    })
-    .eq('id', scanRunId);
+  const { count } = await supabase.from('page_snapshots').select('id', { count: 'exact', head: true }).eq('scan_run_id', scanRunId);
+  await supabase.from('scan_runs').update({
+    finished_at: new Date().toISOString(), status: 'completed', companies_scanned: companiesScanned, pages_scanned: count || 0, errors,
+  }).eq('id', scanRunId);
 
   console.log(`Scan complete. Companies: ${companiesScanned}, snapshots: ${count || 0}, errors: ${errors}`);
 }
 
-main().catch(err => {
-  console.error('Fatal error:', err);
-  process.exit(1);
-});
+main().catch(err => { console.error('Fatal error:', err); process.exit(1); }); 
