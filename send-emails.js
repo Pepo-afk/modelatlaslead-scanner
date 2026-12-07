@@ -8,7 +8,7 @@ const supabase = createClient(
 );
 
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
-const DEFAULT_FROM_DOMAIN = 'hello@try.modelatlas.net'; // Used for app notifications
+const DEFAULT_FROM_DOMAIN = 'hello@try.modelatlas.net';
 
 function getFirstName(fullName) {
   if (!fullName) return 'there';
@@ -22,13 +22,13 @@ async function getProfile(userId) {
     .eq('id', userId)
     .single();
     
+  // Default is now 'daily' instead of 'weekly'
   return profile || { 
     plan: 'free', sender_name: 'ModelAtlas', ai_enabled: false, 
-    email: null, notify_signals: true, auto_pilot: false, digest_frequency: 'weekly'
+    email: null, notify_signals: true, auto_pilot: false, digest_frequency: 'daily'
   };
 }
 
-// --- RESEND: For App Notifications (Summaries) ---
 async function sendEmailViaResend(fromAddress, to, subject, htmlBody, textBody) {
   const response = await fetch('https://api.resend.com/emails', {
     method: 'POST',
@@ -67,7 +67,6 @@ async function sendSummaryNotification(userEmail, signals) {
   }
 }
 
-// --- NODEMAILER: For User Outreach (BYOM) ---
 async function getMailboxWithPassword(userId) {
   const { data: mailbox } = await supabase
     .from('user_mailboxes')
@@ -117,7 +116,6 @@ async function generateAIEmail(firstName, company, signalDetail, userContext, se
   }
 }
 
-// ---------- MAIN ----------
 async function processPendingSignals() {
   console.log('Checking for pending signals...');
 
