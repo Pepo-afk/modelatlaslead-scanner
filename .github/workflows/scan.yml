@@ -2,50 +2,47 @@ name: Daily Monitor, Signals & Emails
 
 on:
   schedule:
-    - cron: '0 9 * * *'
+    - cron: '0 9 * * *' # Runs daily at 9 AM UTC
   workflow_dispatch:
 
 jobs:
   monitor:
     runs-on: ubuntu-latest
     env:
-      NODE_OPTIONS: --max-old-space-size=6144
+      NODE_OPTIONS: --max-old-space-size=6144 # CRITICAL: Increases memory limit to 6GB
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '20'
 
-      - run: npm install axios cheerio @supabase/supabase-js rss-parser
+      - name: Install dependencies
+        run: npm install axios cheerio @supabase/supabase-js rss-parser nodemailer
 
-      # 1. Scan company websites
       - name: Run Web Scanner
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
         run: node scanner.js
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
 
-      # 2. Collect Google News articles
       - name: Collect Google News Articles
-        run: node google-news-scanner.js
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: node google-news-scanner.js
 
-      # 3. Generate signals (hybrid: keyword + AI)
       - name: Generate Signals
-        run: node generate-signals.js
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          DISABLE_CAP: true
+        run: node generate-signals.js
 
-      # 4. Send emails for pending signals
       - name: Send Emails
-        run: node send-emails.js
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          SERVER_API_KEY: ${{ secrets.SERVER_API_KEY }}
+        run: node send-emails.js
