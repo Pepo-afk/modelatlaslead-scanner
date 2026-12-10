@@ -12,11 +12,16 @@ const supabase = createClient(
 );
 
 const MAX_PAGES_PER_COMPANY = 3;
-const COMPANY_CONCURRENCY = 15;
-const GLOBAL_HTTP_CONCURRENCY = 40;
-const FETCH_TIMEOUT_MS = 5000;
+const COMPANY_CONCURRENCY = 5;            // was 15: network is the bottleneck, not CPU
+const GLOBAL_HTTP_CONCURRENCY = 20;       // was 40
+const FETCH_TIMEOUT_MS = 5000;            // idle/socket timeout
+const TOTAL_REQUEST_DEADLINE_MS = 8000;   // hard cap per request, even if bytes keep trickling in
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2MB cap per response
+const MAX_STORED_TEXT_CHARS = 200000;     // cap on cleaned text stored/hashed
+const MAX_JOB_ELEMENTS_PER_SELECTOR = 500;
+const WARN_RESPONSE_CHARS = 1000000;      // log URLs of unusually large pages
 const SCAN_BATCH_SIZE = 5000;
-const CHUNK_SIZE = 500; // Process 500 at a time to prevent OOM
+const CHUNK_SIZE = 500;
 const DB_PAGE_SIZE = 1000;
 const MAX_ARTICLE_LINKS = 20;
 
@@ -49,10 +54,15 @@ const httpClient = axios.create({
   httpAgent,
   httpsAgent,
   maxRedirects: 5,
+  maxContentLength: MAX_RESPONSE_BYTES,
+  maxBodyLength: MAX_RESPONSE_BYTES,
+  responseType: 'text',
+  transformResponse: [(d) => d], // never JSON-parse anything
   validateStatus: (status) => status < 500,
   headers: {
     'User-Agent': USER_AGENT,
     'Accept-Language': 'en-US,en;q=0.9',
+    'Accept': 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
   },
 });
 
@@ -83,10 +93,23 @@ const httpSemaphore = new Semaphore(GLOBAL_HTTP_CONCURRENCY);
 async function fetchWithLimit(url, conditionalHeaders = {}) {
   await httpSemaphore.acquire();
   try {
-    const response = await httpClient.get(url, { headers: conditionalHeaders });
+    const response = await httpClient.get(url, {
+      headers: conditionalHeaders,
+      signal: AbortSignal.timeout(TOTAL_REQUEST_DEADLINE_MS),
+    });
+
+    // Only accept HTML-ish bodies (skip PDFs, downloads, media, etc.)
+    if (response.status === 200) {
+      const type = String(response.headers?.['content-type'] || '').toLowerCase();
+      if (type && !/html|xml/.test(type)) return null;
+      if (typeof response.data !== 'string') return null;
+      if (response.data.length > WARN_RESPONSE_CHARS) {
+        console.warn(`  Large page (${Math.round(response.data.length / 1024)}KB): ${url}`);
+      }
+    }
     return response;
   } catch (err) {
-    return null;
+    return null; // includes oversized responses (maxContentLength) and aborted requests
   } finally {
     httpSemaphore.release();
   }
@@ -101,17 +124,20 @@ function hashText(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
 
-function countJobs(html) {
-  const $ = cheerio.load(html);
+// Takes an already-loaded cheerio instance (no second parse).
+// Must be called BEFORE extractVisibleText, which mutates the DOM.
+function countJobs($) {
   const selectors = ['.job', '.position', '.opening', '.job-listing', '[class*="job"]', '[class*="position"]', '[class*="opening"]', 'article', '.card', 'li'];
+  const jobRegex = /\b(engineer|developer|manager|designer|sales|marketing|support|analyst|specialist|associate|director|vp|representative|consultant)\b/i;
   let maxCount = 0;
   for (const sel of selectors) {
-    const elements = $(sel);
-    const jobLike = elements.filter((i, el) => {
-      const t = $(el).text().toLowerCase();
-      return /\b(engineer|developer|manager|designer|sales|marketing|support|analyst|specialist|associate|director|vp|representative|consultant)\b/i.test(t);
+    const elements = $(sel).slice(0, MAX_JOB_ELEMENTS_PER_SELECTOR);
+    let count = 0;
+    elements.each((i, el) => {
+      const t = $(el).text().slice(0, 1000);
+      if (jobRegex.test(t)) count++;
     });
-    maxCount = Math.max(maxCount, jobLike.length);
+    if (count > maxCount) maxCount = count;
   }
   return maxCount;
 }
@@ -123,6 +149,7 @@ function extractArticleLinks($, baseUrl) {
   const seen = new Set();
 
   $('a[href]').each((i, el) => {
+    if (articles.length >= MAX_ARTICLE_LINKS) return false; // stop early
     const href = $(el).attr('href');
     if (!href) return;
     const text = ($(el).text() || '').trim().replace(/\s+/g, ' ');
@@ -135,7 +162,7 @@ function extractArticleLinks($, baseUrl) {
 
     const path = url.pathname.replace(/\/$/, '');
     if (path === basePath) return;
-    
+
     const segments = path.split('/').filter(Boolean);
     if (segments.length < 2) return;
 
@@ -241,15 +268,15 @@ async function scanCompany(company, scanRunId) {
 
   let candidates;
   try {
-    const $ = cheerio.load(homeRes.data);
+    const $home = cheerio.load(homeRes.data);
     const links = [];
-    $('a[href]').each((i, el) => {
-      const href = $(el).attr('href');
+    $home('a[href]').each((i, el) => {
+      const href = $home(el).attr('href');
       if (href) links.push(href);
     });
     candidates = pickCandidatePages(links, website);
-    homeRes.data = null; // FREE MEMORY
   } catch { return; }
+  finally { homeRes.data = null; }
 
   if (candidates.length === 0) return;
 
@@ -285,28 +312,35 @@ async function scanCompany(company, scanRunId) {
     if (res.status === 304) return { candidate, existing, status: 'not_modified' };
     if (res.status >= 400 || !res.data) return { candidate, existing, status: 'error' };
 
-    const $ = cheerio.load(res.data);
-    const cleanedText = extractVisibleText($);
-    const textHash = hashText(cleanedText);
-    const jobCount = candidate.pageType === 'careers' ? countJobs(res.data) : null;
-    const etag = res.headers?.etag || null;
-    const lastModified = res.headers?.['last-modified'] || null;
+    let cleanedText, textHash, jobCount, articleLinks = null;
+    try {
+      // Parse ONCE. Order matters: count jobs before extractVisibleText mutates the DOM.
+      const $ = cheerio.load(res.data);
+      jobCount = candidate.pageType === 'careers' ? countJobs($) : null;
+      cleanedText = extractVisibleText($).slice(0, MAX_STORED_TEXT_CHARS);
+      textHash = hashText(cleanedText);
 
-    let articleLinks = null;
-    if (candidate.pageType === 'blog' || candidate.pageType === 'press') {
-      try {
-        articleLinks = extractArticleLinks($, candidate.url);
-        if (articleLinks.length === 0) articleLinks = null;
-      } catch { articleLinks = null; }
+      if (candidate.pageType === 'blog' || candidate.pageType === 'press') {
+        try {
+          articleLinks = extractArticleLinks($, candidate.url);
+          if (articleLinks.length === 0) articleLinks = null;
+        } catch { articleLinks = null; }
+      }
+    } catch {
+      res.data = null;
+      return { candidate, existing, status: 'error' };
     }
 
-    const result = {
+    const etag = res.headers?.etag || null;
+    const lastModified = res.headers?.['last-modified'] || null;
+    const httpStatus = res.status;
+    res.data = null; // release the raw HTML; $ goes out of scope on return
+
+    return {
       candidate, existing, status: 'fetched',
       cleanedText, textHash, jobCount, etag, lastModified,
-      httpStatus: res.status, articleLinks,
+      httpStatus, articleLinks,
     };
-    res.data = null; // FREE MEMORY
-    return result;
   }));
 
   const newPageRows = [];
@@ -356,13 +390,15 @@ async function scanCompany(company, scanRunId) {
     }
   }
 
-  fetchResults.length = 0; // FREE MEMORY
+  fetchResults.length = 0;
 
   if (newPageRows.length > 0) {
     const insertPayload = newPageRows.map(({ _pendingSnapshot, _pendingUpdate, ...row }) => row);
     const { data: inserted, error: insertErr } = await supabase.from('company_pages').insert(insertPayload).select('id, page_url');
 
-    if (!insertErr && inserted) {
+    if (insertErr) {
+      console.error(`company_pages insert failed (${company.company_name}): ${insertErr.message}`);
+    } else if (inserted) {
       const idByUrl = new Map(inserted.map(r => [r.page_url, r.id]));
       for (const row of newPageRows) {
         const id = idByUrl.get(row.page_url);
@@ -387,17 +423,21 @@ async function scanCompany(company, scanRunId) {
     }
   }
 
-  if (snapshotRows.length > 0) await supabase.from('page_snapshots').insert(snapshotRows);
+  if (snapshotRows.length > 0) {
+    const { error: snapErr } = await supabase.from('page_snapshots').insert(snapshotRows);
+    if (snapErr) console.error(`page_snapshots insert failed (${company.company_name}): ${snapErr.message}`);
+  }
   if (pageUpsertRows.length > 0) {
     const cleaned = pageUpsertRows.map(row => {
       const out = {}; for (const [k, v] of Object.entries(row)) if (v !== undefined) out[k] = v; return out;
     });
-    await supabase.from('company_pages').upsert(cleaned, { onConflict: 'id' });
+    const { error: upsertErr } = await supabase.from('company_pages').upsert(cleaned, { onConflict: 'id' });
+    if (upsertErr) console.error(`company_pages upsert failed (${company.company_name}): ${upsertErr.message}`);
   }
 }
 
 async function main() {
-  console.log(`Starting rotation scan (batch: ${SCAN_BATCH_SIZE}, chunk: ${CHUNK_SIZE})...`);
+  console.log(`Starting rotation scan (batch: ${SCAN_BATCH_SIZE}, chunk: ${CHUNK_SIZE}, company concurrency: ${COMPANY_CONCURRENCY})...`);
 
   const { data: run, error: runErr } = await supabase.from('scan_runs').insert({ status: 'running' }).select('id').single();
   if (runErr || !run) { console.error('Could not create scan_run:', runErr?.message); process.exit(1); }
@@ -436,11 +476,10 @@ async function main() {
       }
     });
 
-    const memAfter = Math.round(process.memoryUsage().heapUsed / 1024 / 1024);
-    console.log(`  Chunk ${chunkNumber} done. Heap: ${memAfter}MB`);
+    const mem = process.memoryUsage();
+    console.log(`  Chunk ${chunkNumber} done. Heap: ${Math.round(mem.heapUsed / 1024 / 1024)}MB, RSS: ${Math.round(mem.rss / 1024 / 1024)}MB`);
 
-    // This ONLY works because of --expose-gc in the YAML file
-    if (typeof global.gc === 'function') global.gc(); 
+    if (typeof global.gc === 'function') global.gc(); // only active with --expose-gc
   }
 
   const nowIso = new Date().toISOString();
@@ -459,4 +498,5 @@ async function main() {
   console.log(`Scan complete. Companies: ${companiesScanned}, snapshots: ${count || 0}, errors: ${errors}`);
 }
 
-main().catch(err => { console.error('Fatal error:', err); process.exit(1); }); 
+main().catch(err => { console.error('Fatal error:', err); process.exit(1); });
+ 
